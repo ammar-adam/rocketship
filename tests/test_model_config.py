@@ -35,9 +35,6 @@ LIVE_CALL_SITES = [
     "frontend/app/api/run/[runId]/debate/[ticker]/cross-exam/route.ts",
 ]
 
-# Dead code, deleted in Phase 1. Excluded rather than silently passing.
-KNOWN_DEAD = ["frontend/src/lib/deepseek.ts"]
-
 
 def _read(rel: str) -> str:
     with io.open(os.path.join(REPO_ROOT, rel), encoding="utf-8") as f:
