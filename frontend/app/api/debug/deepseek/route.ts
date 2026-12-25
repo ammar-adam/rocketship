@@ -1,7 +1,11 @@
 import { NextResponse } from 'next/server';
+import { blockInProduction } from '@/src/lib/debugOnly';
 import { DEEPSEEK_MODEL, DEEPSEEK_THINKING } from '@/src/lib/model';
 
 export async function GET() {
+  const blocked = blockInProduction();
+  if (blocked) return blocked;
+
   const apiKey = process.env.DEEPSEEK_API_KEY;
   const baseUrl = process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com/v1';
   

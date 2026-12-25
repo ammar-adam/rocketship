@@ -8,14 +8,17 @@ RocketShip implements multiple layers of security following OWASP best practices
 
 ### 1. Rate Limiting
 
-All API endpoints are protected by IP-based rate limiting to prevent abuse:
+The endpoints that start compute or paid API calls, and the portfolio read, are rate limited per IP:
 
 | Endpoint Type | Limit | Window |
 |---------------|-------|--------|
-| Heavy (debate, optimize) | 5 requests | 1 minute |
+| Heavy (debate, cross-exam, optimize) | 5 requests | 1 minute |
 | Medium (run creation) | 10 requests | 1 minute |
-| Light (status polling) | 60 requests | 1 minute |
-| Debug endpoints | 20 requests | 1 minute |
+| Light (reading the portfolio) | 60 requests | 1 minute |
+
+Status, events and artifact reads are not limited. `/api/debug/*` returns 404 in
+production. Counters are held in memory per server instance, so on Vercel the limits
+are approximate.
 
 **Implementation**: `frontend/src/lib/rateLimit.ts`
 

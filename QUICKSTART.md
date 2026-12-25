@@ -51,7 +51,7 @@ EOF
 ```
 
 **Note:** 
-- Without a valid DeepSeek API key, the debate stage will use mock data
+- Without a valid DeepSeek API key, the debate stage ends with an error
 - NEWS_API_KEY is optional but recommended for news fetching
 
 ## Running the Application
@@ -72,22 +72,11 @@ The app will be available at **http://localhost:3000**
 3. **RocketScore Loading** - Watch rocket animation with real progress
 4. **Dashboard** - View sortable table of results
 5. **Debate** - Run DeepSeek agents, see BUY/HOLD/WAIT verdicts
-6. **Stock Detail** - View Bull/Bear/Regime/Volume agents + Judge verdict
+6. **Stock Detail** - View Bull/Bear/Regime/Value agents + Judge verdict
 7. **Optimization** - Run portfolio optimizer
 8. **Results** - View allocations and sector breakdown
 
 ## Testing
-
-### Run E2E Test Script
-
-```bash
-# Start frontend first (in another terminal)
-cd frontend && npm run dev
-
-# Run test (in project root)
-chmod +x test_flow.sh
-./test_flow.sh
-```
 
 ### Manual Test Flow
 
@@ -235,16 +224,10 @@ curl https://your-app.vercel.app/
 
 # Test backend proxy (if PY_BACKEND_URL is set)
 curl https://your-app.vercel.app/api/run -X POST -H "Content-Type: application/json" -d '{"mode":"import","tickers":["AAPL","MSFT"]}'
-
-# Check API key status (should show key info, not errors)
-curl https://your-app.vercel.app/api/debug/keys
-
-# Test DeepSeek connection (requires valid key)
-curl https://your-app.vercel.app/api/debug/deepseek
-
-# Test NewsAPI connection (requires valid key)
-curl https://your-app.vercel.app/api/debug/news
 ```
+
+`/api/debug/keys`, `/api/debug/deepseek` and `/api/debug/news` check the keys in local
+development. They return 404 in production, because each call spends a server key.
 
 ### Troubleshooting
 

@@ -170,6 +170,9 @@ npm run build
 - `POST /api/run/[runId]/debate` - Run debate stage
 - `POST /api/run/[runId]/optimize` - Run portfolio optimization
 - `GET /api/runs/[runId]/[...artifact]` - Serve run artifacts
+
+Local development only (404 in production):
+
 - `GET /api/debug/keys` - Check API key status
 - `GET /api/debug/deepseek` - Test DeepSeek connection
 - `GET /api/debug/news` - Test NewsAPI connection
