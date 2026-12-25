@@ -28,6 +28,7 @@ from evals import context as ctx
 from evals import metrics as M
 from evals import news as news_mod
 from evals.asof import neutralise_quality_score
+from evals.budget import BudgetExceeded
 from evals.llm import LLMUnavailable
 
 
@@ -91,7 +92,7 @@ def run_arm(arm: str, pairs: list[dict], ranks: dict, seed: int, workers: int,
             p = futs[fut]
             try:
                 results.append(fut.result())
-            except LLMUnavailable:
+            except (LLMUnavailable, BudgetExceeded):
                 raise
             except Exception as e:
                 errors.append({
@@ -224,9 +225,10 @@ def main(argv=None) -> int:
                 skipped[arm] = str(e).splitlines()[0]
                 arm_rows = []
                 break
-            except B.BudgetExceeded as e:
+            except BudgetExceeded as e:
                 print("  BUDGET STOP: " + str(e).splitlines()[0])
-                skipped[arm] = "budget ceiling reached"
+                skipped[arm] = ("budget ceiling reached; results cover "
+                                + str(seed - 1) + " of " + str(n_seeds) + " seeds")
                 break
             arm_rows.extend(rows)
             for h in args.horizons:
