@@ -24,6 +24,66 @@ _last_request_time = 0
 _request_lock = threading.Lock()
 _MIN_REQUEST_INTERVAL = 0.1  # 100ms between requests to avoid rate limiting
 
+# Production points this at the persistent volume (see Dockerfile). The default is
+# relative to the working directory.
+CACHE_DIR = os.environ.get("CACHE_DIR", "cache")
+
+_network_fetches = 0
+
+
+def network_fetches() -> int:
+    """How many tickers' prices or fundamentals this process has gone to Yahoo for."""
+    return _network_fetches
+
+
+def _today() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def prune_cache() -> None:
+    """Delete cache files from earlier days; their names carry the date, so nothing reads them."""
+    if not os.path.isdir(CACHE_DIR):
+        return
+    for name in os.listdir(CACHE_DIR):
+        if name.endswith(".pkl") and not name.endswith(f"_{_today()}.pkl"):
+            try:
+                os.remove(os.path.join(CACHE_DIR, name))
+            except OSError:
+                pass
+
+
+def _write_cache(obj, path: str) -> None:
+    """Best effort: a full or read-only disk must not lose data already fetched."""
+    temp_path = f"{path}.{threading.get_ident()}.tmp"
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        pd.to_pickle(obj, temp_path)
+        os.replace(temp_path, path)
+    except OSError as e:
+        print(f"[WARN] Could not write cache file {path}: {e}")
+
+
+def get_info(ticker: str) -> dict:
+    """
+    yfinance's fundamentals dict for a ticker, cached for the day.
+
+    Sector and quality both need it, and each `.info` read is several requests to
+    Yahoo. Raises whatever yfinance raises; failures and empty replies are not cached.
+    """
+    global _network_fetches
+    cache_file = os.path.join(CACHE_DIR, f"{ticker}_info_{_today()}.pkl")
+    if os.path.exists(cache_file):
+        try:
+            return pd.read_pickle(cache_file)
+        except Exception as e:
+            print(f"[WARN] Failed to load cached fundamentals for {ticker}: {e}")
+
+    _network_fetches += 1
+    info = yf.Ticker(ticker).info
+    if info and info.get("sector"):
+        _write_cache(info, cache_file)
+    return info
+
 
 def _download_with_timeout(ticker: str, lookback_days: int, timeout: int = 30) -> Optional[pd.DataFrame]:
     """Download data with a hard timeout using ThreadPoolExecutor."""
@@ -59,15 +119,11 @@ def fetch_ohlcv(ticker: str, lookback_days: int = 252) -> Optional[pd.DataFrame]
     Returns:
         DataFrame with OHLCV data, or None if fetch fails
         
-    The function caches data to cache/{ticker}_{date}.pkl and reuses it
+    The function caches data to CACHE_DIR/{ticker}_{lookback}d_{date}.pkl and reuses it
     if the cache file is less than 1 day old.
     """
-    # Create cache directory if it doesn't exist
-    os.makedirs("cache", exist_ok=True)
-    
-    # Generate cache filename with today's date and lookback period
-    today = datetime.now().strftime("%Y-%m-%d")
-    cache_file = f"cache/{ticker}_{lookback_days}d_{today}.pkl"
+    # Cache filename carries today's date and the lookback period
+    cache_file = os.path.join(CACHE_DIR, f"{ticker}_{lookback_days}d_{_today()}.pkl")
     
     # Check if cache exists and is fresh (< 1 day old)
     if os.path.exists(cache_file):
@@ -80,7 +136,8 @@ def fetch_ohlcv(ticker: str, lookback_days: int = 252) -> Optional[pd.DataFrame]
                 print(f"[WARN] Failed to load cache for {ticker}: {e}")
     
     # Rate limiting - ensure minimum interval between requests
-    global _last_request_time
+    global _last_request_time, _network_fetches
+    _network_fetches += 1
     with _request_lock:
         now = time.time()
         elapsed = now - _last_request_time
@@ -109,7 +166,7 @@ def fetch_ohlcv(ticker: str, lookback_days: int = 252) -> Optional[pd.DataFrame]
                 raise ValueError(f"Insufficient data points: {len(df)} (need at least 60)")
 
             # Save to cache
-            df.to_pickle(cache_file)
+            _write_cache(df, cache_file)
             return df
 
         except Exception as e:

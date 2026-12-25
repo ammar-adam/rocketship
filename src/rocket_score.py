@@ -247,9 +247,8 @@ def compute_quality_score(ticker: str, signals: dict) -> tuple[float, dict]:
     # Try to fetch fundamentals from yfinance
     fundamentals_available = False
     try:
-        import yfinance as yf
-        stock = yf.Ticker(ticker)
-        info = stock.info
+        from src.data_fetcher import get_info
+        info = get_info(ticker)
         
         # Operating margin
         op_margin = info.get('operatingMargins')

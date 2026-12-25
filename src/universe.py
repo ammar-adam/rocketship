@@ -1,11 +1,12 @@
 """Stock universe management and ticker fetching."""
 import pandas as pd
-import yfinance as yf
 from typing import List
 import time
 import httpx
 from io import StringIO
 import os
+
+from src.data_fetcher import get_info
 
 
 # Hardcoded MAG7 stocks to exclude
@@ -158,9 +159,7 @@ def get_sector(ticker: str) -> str:
         Sector name or "Unknown" if not available
     """
     try:
-        stock = yf.Ticker(ticker)
-        info = stock.info
-        sector = info.get("sector", "Unknown")
+        sector = get_info(ticker).get("sector", "Unknown")
         return sector
         
     except Exception as e:

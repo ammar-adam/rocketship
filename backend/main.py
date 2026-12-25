@@ -21,6 +21,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, BackgroundTasks, HTTPException, Request
 from fastapi.responses import JSONResponse, FileResponse
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel, Field
 import uvicorn
 
@@ -150,6 +151,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# rocket_scores.json is over 1 MB of repetitive JSON.
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
+
 
 # ============================================================================
 # Helper Functions
@@ -277,7 +281,7 @@ def run_rocketscore_pipeline(run_id: str, mode: str, tickers: Optional[List[str]
         sys.path.insert(0, os.path.dirname(app_dir))
 
     try:
-        from src.data_fetcher import fetch_ohlcv
+        from src.data_fetcher import fetch_ohlcv, network_fetches, prune_cache
         from src.signals import compute_signals
         from src.rocket_score import compute_rocket_score
         from src.universe import get_universe, get_sector
@@ -352,6 +356,9 @@ def run_rocketscore_pipeline(run_id: str, mode: str, tickers: Optional[List[str]
 
         import time as _time
 
+        prune_cache()
+        fetches_at_last_pause = network_fetches()
+
         for i, ticker in enumerate(ticker_list):
             try:
                 # Update status before each ticker
@@ -363,8 +370,10 @@ def run_rocketscore_pipeline(run_id: str, mode: str, tickers: Optional[List[str]
                 })
                 append_log(run_id, f"[{i+1}/{len(ticker_list)}] Analyzing {ticker}...")
 
-                # Rate limiting pause every 50 tickers to avoid Yahoo rate limits
-                if i > 0 and i % 50 == 0:
+                # Rate limiting pause every 50 tickers to avoid Yahoo rate limits.
+                # Pointless when those tickers all came from today's cache.
+                if i > 0 and i % 50 == 0 and network_fetches() > fetches_at_last_pause:
+                    fetches_at_last_pause = network_fetches()
                     append_log(run_id, f"Brief pause at {i} tickers to avoid rate limiting...")
                     _time.sleep(2)
 
