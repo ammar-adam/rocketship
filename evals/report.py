@@ -190,7 +190,7 @@ def write_report(summary: dict) -> str:
             a("")
 
     if summary.get("skipped_arms"):
-        a("### Arms that did not run")
+        a("### Arms that did not run or were cut short")
         a("")
         for arm, why in summary["skipped_arms"].items():
             a("- `" + arm + "`: " + why)

@@ -6,8 +6,8 @@ Byte-identical across arms except where an arm is *defined* by a difference
 comparison: if the arms saw different inputs, any difference in outcome would
 be uninterpretable.
 
-The layout deliberately mirrors backend/main.py::run_single_debate_with_news, so the full_debate arm is fed the same shape production feeds
-its agents.
+The layout deliberately mirrors backend/main.py::run_single_debate_with_news, so
+the full_debate arm is fed the same shape production feeds its agents.
 """
 from __future__ import annotations
 
