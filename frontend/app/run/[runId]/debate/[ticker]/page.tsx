@@ -7,6 +7,7 @@ import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
 import { Collapsible } from '@/components/ui/Collapsible';
 import { SkeletonCard } from '@/components/ui/Skeleton';
+import { displayVerdict, verdictVariant, type CrossExam } from '@/src/lib/debate';
 import styles from './detail.module.css';
 
 // Generic agent output - handles both parsed JSON and raw string fallback
@@ -120,11 +121,7 @@ interface DebateData {
   };
   judge?: JudgeOutput;
   final?: { verdict: string; confidence: number; reasons: string[] };
-  cross_exam?: Array<{
-    type: string;
-    critique: string;
-    timestamp: string;
-  }>;
+  cross_exam?: CrossExam[];
   warnings?: string[];
   data_sources?: string[];
 }
@@ -257,6 +254,7 @@ export default function DebateDetailPage() {
   }
 
   const judge = data.judge;
+  const verdict = displayVerdict(data);
   const bull = data.agents?.bull;
   const bear = data.agents?.bear;
   const regime = data.agents?.regime;
@@ -283,10 +281,10 @@ export default function DebateDetailPage() {
           <h1 className={styles.ticker}>{ticker}</h1>
           {judge && (
             <Badge
-              variant={judge.verdict === 'BUY' ? 'buy' : judge.verdict === 'HOLD' ? 'hold' : 'sell'}
+              variant={verdictVariant(verdict)}
               size="md"
             >
-              {judge.verdict} ({judge.confidence}%)
+              {verdict} ({judge.confidence}%)
             </Badge>
           )}
           {data.rank && (
@@ -310,7 +308,7 @@ export default function DebateDetailPage() {
         {judge && (
           <Card variant="elevated" className={styles.judgeCard}>
             <CardHeader>
-              <CardTitle>Final Verdict: {judge.verdict}</CardTitle>
+              <CardTitle>Final Verdict: {verdict}</CardTitle>
             </CardHeader>
             <CardContent>
               {judge.reasoning ? (
@@ -363,6 +361,7 @@ export default function DebateDetailPage() {
                 </div>
               )}
 
+              {(judge.agreed_with || judge.rejected) && (
               <div className={styles.judgeDetails}>
                 <div className={styles.section}>
                   <h4>Agreed With</h4>
@@ -388,6 +387,7 @@ export default function DebateDetailPage() {
                   )}
                 </div>
               </div>
+              )}
 
               {judge.decision_triggers && judge.decision_triggers.length > 0 && (
                 <div className={styles.section}>
@@ -500,10 +500,10 @@ export default function DebateDetailPage() {
               <div className={styles.crossExamResults}>
                 {data.cross_exam.map((exam, i) => (
                   <div key={i} className={styles.crossExamItem}>
-                    <Badge variant={exam.type.includes('bull') ? 'buy' : 'wait'} size="sm">
-                      {exam.type.includes('bull') ? 'Bull \u2192 Bear' : 'Bear \u2192 Bull'}
+                    <Badge variant={exam.from === 'bull' ? 'buy' : 'wait'} size="sm">
+                      {exam.from === 'bull' ? 'Bull \u2192 Bear' : 'Bear \u2192 Bull'}
                     </Badge>
-                    <p>{exam.critique}</p>
+                    <p>{exam.payload.critique || exam.payload.thesis}</p>
                   </div>
                 ))}
               </div>
