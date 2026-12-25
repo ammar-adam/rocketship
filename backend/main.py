@@ -1136,6 +1136,17 @@ async def debate_candidates(
                     run_id, ticker, score, candidate, api_key, api_url, client,
                     len(candidates), progress
                 )
+                # Inside the try: a malformed judge field must fail this stock, not
+                # the whole run.
+                judge = debate["judge"]
+                verdict = debate["final"]["verdict"]
+                confidence = judge.get("confidence", 50)
+                tags = (judge.get("tags") or score.get("tags", []))[:4]
+                write_artifact(run_id, f"debate/{ticker}.json", json.dumps(debate, indent=2))
+                append_log(run_id, f"[{ticker}] Completed: {verdict} ({confidence}%)")
+                progress.finish(ticker, "Completed")
+                return {"entry": {**entry, "verdict": verdict, "confidence": confidence, "tags": tags},
+                        **debate["llm_health"]}
             except TickerSkipped:
                 append_log(run_id, f"[{ticker}] skipped by user")
                 write_artifact(run_id, f"debate/{ticker}_skipped.json", json.dumps({
@@ -1159,15 +1170,6 @@ async def debate_candidates(
                 # not look like five healthy calls, or like none at all.
                 return {"entry": {**entry, "error": error_str},
                         "calls": CALLS_PER_DEBATE, "failures": CALLS_PER_DEBATE}
-
-            judge = debate["judge"]
-            entry["verdict"] = debate["final"]["verdict"]
-            entry["confidence"] = judge.get("confidence", 50)
-            entry["tags"] = (judge.get("tags") or score.get("tags", []))[:4]
-            write_artifact(run_id, f"debate/{ticker}.json", json.dumps(debate, indent=2))
-            append_log(run_id, f"[{ticker}] Completed: {entry['verdict']} ({entry['confidence']}%)")
-            progress.finish(ticker, "Completed")
-            return {"entry": entry, **debate["llm_health"]}
 
     # One client for the whole run, so connections are reused.
     async with httpx.AsyncClient(

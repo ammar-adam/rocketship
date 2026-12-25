@@ -104,6 +104,22 @@ def test_every_kind_of_dead_llm_aborts_the_run(main, monkeypatch, failure):
     assert main.read_artifact(RUN, "final_buys.json") is None
 
 
+def test_a_malformed_judge_field_fails_one_stock_not_the_run(main, monkeypatch):
+    async def reply(ticker, is_judge):
+        if is_judge and ticker == TICKERS[2]:
+            return json.dumps({"verdict": "ENTER", "confidence": 70, "tags": {"AI": True}})
+        return GOOD
+
+    fake_llm(monkeypatch, reply)
+    main.run_debate_pipeline(RUN)
+
+    assert load(main, "status.json")["stage"] == "debate_ready"
+    summary = load(main, "debate/debate_summary.json")
+    assert list(summary["byTicker"]) == TICKERS
+    assert summary["byTicker"][TICKERS[2]]["error"]
+    assert summary["byTicker"][TICKERS[2]]["judge_verdict"] == "HOLD"
+
+
 def test_skip_cancels_the_request_in_flight(main, monkeypatch):
     cancelled = []
 
