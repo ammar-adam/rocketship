@@ -153,10 +153,6 @@ SEEDS_PER_ARM: dict[str, int] = {
     "random": 8,
 }
 
-
-def seeds_for(arm: str) -> int:
-    return SEEDS_PER_ARM.get(arm, N_SEEDS)
-
 # ---------------------------------------------------------------------------
 # Model + variance.
 # ---------------------------------------------------------------------------

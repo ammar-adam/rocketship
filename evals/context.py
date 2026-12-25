@@ -6,15 +6,13 @@ Byte-identical across arms except where an arm is *defined* by a difference
 comparison: if the arms saw different inputs, any difference in outcome would
 be uninterpretable.
 
-The layout deliberately mirrors backend/main.py::run_single_debate_with_news
-lines 1332-1362, so the full_debate arm is fed the same shape production feeds
-its agents.
+The layout deliberately mirrors backend/main.py::run_single_debate_with_news, so
+the full_debate arm is fed the same shape production feeds its agents.
 """
 from __future__ import annotations
 
 import json
 
-from evals import config as C
 from evals import news as news_mod
 from evals.asof import score_as_of
 
@@ -133,21 +131,3 @@ def build(ticker: str, as_of: str, rank: int, total: int,
         "context_chars": len(context),
     }
     return context, provenance
-
-
-def rank_universe(as_of: str) -> dict[str, int]:
-    """
-    RocketScore rank (1 = best) within the eval universe on this date.
-
-    Production only debates the top ~30 of ~500 by this score. The eval runs
-    every arm over all 50 so the arms are compared on identical pairs; the rank
-    is passed into the context exactly as production passes it.
-    """
-    scores = []
-    for t in C.TICKERS:
-        try:
-            scores.append((t, score_as_of(t, as_of)["rocket_score"]))
-        except Exception:
-            scores.append((t, float("-inf")))
-    scores.sort(key=lambda kv: kv[1], reverse=True)
-    return {t: i + 1 for i, (t, _) in enumerate(scores)}

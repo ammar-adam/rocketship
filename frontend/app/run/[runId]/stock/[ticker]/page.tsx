@@ -9,6 +9,7 @@ import { Collapsible } from '@/components/ui/Collapsible';
 import { SkeletonCard } from '@/components/ui/Skeleton';
 import { PageShell } from '@/components/ui/PageShell';
 import { EmptyState } from '@/components/ui/EmptyState';
+import { displayVerdict, verdictVariant } from '@/src/lib/debate';
 import styles from './stock.module.css';
 
 interface RocketScore {
@@ -68,8 +69,9 @@ interface DebateData {
   judge?: {
     verdict: string;
     confidence: number;
-    executive_summary: string;
+    reasoning?: string;
   };
+  final?: { verdict: string };
   warnings?: string[];
 }
 
@@ -166,17 +168,17 @@ export default function StockDetailPage() {
             <CardContent>
               <div className={styles.verdictHeader}>
                 <Badge 
-                  variant={debateData.judge.verdict === 'BUY' ? 'buy' : debateData.judge.verdict === 'HOLD' ? 'hold' : 'sell'}
+                  variant={verdictVariant(displayVerdict(debateData))}
                   size="md"
                 >
-                  {debateData.judge.verdict}
+                  {displayVerdict(debateData)}
                 </Badge>
                 <span className={styles.confidence}>
                   {debateData.judge.confidence}% confidence
                 </span>
               </div>
               <p className={styles.verdictSummary}>
-                {debateData.judge.executive_summary}
+                {debateData.judge.reasoning}
               </p>
               <Link href={`/run/${runId}/debate/${ticker}`} className={styles.debateLink}>
                 View Full Debate →

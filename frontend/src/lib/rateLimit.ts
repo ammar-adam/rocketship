@@ -108,7 +108,7 @@ export function getClientIp(headers: Headers): string {
 
 // Predefined rate limit configurations
 export const RATE_LIMITS = {
-  // Heavy endpoints (debate, optimize)
+  // Heavy endpoints (debate, cross-exam, optimize)
   heavy: {
     limit: 5,
     windowMs: 60 * 1000, // 5 per minute
@@ -120,17 +120,11 @@ export const RATE_LIMITS = {
     windowMs: 60 * 1000, // 10 per minute
     identifier: 'medium'
   },
-  // Light endpoints (status polling)
+  // Light endpoints (reading the portfolio)
   light: {
     limit: 60,
     windowMs: 60 * 1000, // 60 per minute
     identifier: 'light'
-  },
-  // Debug endpoints
-  debug: {
-    limit: 20,
-    windowMs: 60 * 1000, // 20 per minute
-    identifier: 'debug'
   }
 } as const;
 

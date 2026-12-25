@@ -112,14 +112,6 @@ export async function saveText(runId: string, artifactPath: string, content: str
 }
 
 /**
- * Save JSON content to storage
- */
-export async function saveJson(runId: string, artifactPath: string, data: unknown): Promise<void> {
-  const content = JSON.stringify(data, null, 2);
-  await saveText(runId, artifactPath, content);
-}
-
-/**
  * Append text to a file (logs)
  */
 export async function appendText(runId: string, artifactPath: string, content: string): Promise<void> {
@@ -159,14 +151,6 @@ export async function readText(runId: string, artifactPath: string): Promise<str
 }
 
 /**
- * Read JSON content from storage
- */
-export async function readJson<T = unknown>(runId: string, artifactPath: string): Promise<T> {
-  const content = await readText(runId, artifactPath);
-  return JSON.parse(content);
-}
-
-/**
  * Check if an artifact exists
  */
 export async function exists(runId: string, artifactPath: string): Promise<boolean> {
@@ -186,28 +170,6 @@ export async function exists(runId: string, artifactPath: string): Promise<boole
       return true;
     } catch {
       return false;
-    }
-  }
-}
-
-/**
- * List files in a directory (prefix for blob storage)
- */
-export async function list(runId: string, prefix: string = ''): Promise<string[]> {
-  if (storageMode === 'vercel-blob' && hasBlobToken) {
-    const { list: blobList } = await import('@vercel/blob');
-    const blobPrefix = prefix ? `runs/${runId}/${prefix}` : `runs/${runId}/`;
-    const { blobs } = await blobList({ prefix: blobPrefix });
-    return blobs.map(b => b.pathname.replace(`runs/${runId}/`, ''));
-  } else {
-    const dirPath = prefix
-      ? getArtifactPath(runId, prefix)
-      : getRunPath(runId);
-    try {
-      const entries = await fs.readdir(dirPath, { withFileTypes: true });
-      return entries.map(e => e.name);
-    } catch {
-      return [];
     }
   }
 }
@@ -241,32 +203,4 @@ export async function listRuns(): Promise<string[]> {
       return [];
     }
   }
-}
-
-/**
- * Delete a run and all its artifacts
- */
-export async function deleteRun(runId: string): Promise<void> {
-  if (storageMode === 'vercel-blob' && hasBlobToken) {
-    const { del, list: blobList } = await import('@vercel/blob');
-    const blobPrefix = `runs/${runId}/`;
-    const { blobs } = await blobList({ prefix: blobPrefix });
-    for (const blob of blobs) {
-      await del(blob.url);
-    }
-  } else {
-    const runPath = getRunPath(runId);
-    await fs.rm(runPath, { recursive: true, force: true });
-  }
-}
-
-/**
- * Get storage info for debugging
- */
-export function getStorageInfo(): { mode: StorageMode; basePath: string; hasBlobToken: boolean } {
-  return {
-    mode: storageMode,
-    basePath: getRunsBasePath(),
-    hasBlobToken
-  };
 }

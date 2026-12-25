@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { readArtifact, writeArtifact, appendText } from '@/src/lib/storage';
 import { DEEPSEEK_MODEL, DEEPSEEK_THINKING } from '@/src/lib/model';
 import { useBackend, backendPost } from '@/src/lib/backend';
+import { checkRateLimit, getClientIp, RATE_LIMITS, rateLimitResponse } from '@/src/lib/rateLimit';
 
 const DEEPSEEK_API_URL = process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com/v1';
 
@@ -9,6 +10,11 @@ export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ runId: string; ticker: string }> }
 ) {
+  const rateLimitResult = checkRateLimit(getClientIp(request.headers), RATE_LIMITS.heavy);
+  if (!rateLimitResult.success) {
+    return rateLimitResponse(rateLimitResult);
+  }
+
   const { runId, ticker } = await params;
   
   try {

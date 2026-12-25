@@ -209,7 +209,7 @@ The backend fetches S&P 500 tickers from Wikipedia. If Wikipedia is down, blocke
 2. **Verify Fallback CSV Exists**
    ```bash
    fly ssh console
-   ls -la /app/backend/data/sp500_fallback.csv
+   ls -la /app/backend_data/sp500_fallback.csv
    ```
    
    The fallback CSV should contain ~500 tickers. If missing, the code will raise a clear error.

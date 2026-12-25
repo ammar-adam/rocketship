@@ -230,11 +230,9 @@ def judge_only(ticker, as_of, rank, total, seed):
     """
     The judge prompt fed the context directly.
 
-    NOTE: this is NOT production's judge. Production's judge sees only the four
-    agent memos and never the underlying data (backend/main.py:1573, comment:
-    "no metrics, no news"). A judge with no memos and no data would have nothing
-    to read, so the honest analogue is the judge prompt over the same context
-    every other arm gets. Recorded in results/summary.md.
+    NOTE: this is NOT production's judge, which reads the same context plus the
+    four agent memos. This is the judge prompt over the context alone. Recorded in
+    results/summary.md.
     """
     context, provenance = ctx.build(ticker, as_of, rank, total, include_news=True)
     rec = llm.call(P.JUDGE + P.BRIER_EXTENSION, context,

@@ -392,7 +392,7 @@ pytest                 # hermetic suite: no network, no clock, no cwd dependence
 | `evals/` | the harness: `stages/`, `factors.py`, `stats.py`, `build_wide.py`, `export_lab.py` |
 | `frontend/` | Next.js 16 App Router, CSS Modules over a token layer; `/evals` is the interactive lab |
 | `tests/` | hermetic pytest suite, including a pyflakes gate for undefined names |
-| `results/` | committed outputs: `summary.md`, `stage_{a,a2,c}.json`, `raw/` |
+| `results/` | committed outputs: `summary.md`, `stage_{a,a2,c}.json` (`raw/` is generated, not committed) |
 | `docs/ROADMAP.md` | what is not built: live prediction log, PIT fundamentals, LLM text features |
 
 ---

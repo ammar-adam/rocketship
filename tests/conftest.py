@@ -8,8 +8,7 @@ Two hazards this file exists to neutralise:
 2. `src/rocket_score.py` loads MACRO_TRENDS at import time from the *cwd-relative*
    path "data/macro_trends.json", with `except FileNotFoundError: MACRO_TRENDS = {}`.
    Run pytest from anywhere but the repo root and every macro score silently
-   changes. Tests are pinned to the repo root; `test_macro_cwd.py` covers the
-   hazard itself deliberately.
+   changes. Tests are pinned to the repo root.
 """
 from __future__ import annotations
 

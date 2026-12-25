@@ -11,7 +11,23 @@ import pytest
 from src.optimizer import compute_covariance_matrix, optimize_fallback
 
 pd = pytest.importorskip("pandas")
-cp = pytest.importorskip("cvxpy")
+pytest.importorskip("cvxpy")
+
+
+@pytest.fixture(autouse=True)
+def _no_network(monkeypatch):
+    """Fixed returns in place of the live download; no SPY benchmark series."""
+    import yfinance as yf
+    import src.optimizer as opt
+
+    def returns(tickers, lookback_days=252):
+        rng = np.random.default_rng(0)
+        return pd.DataFrame(rng.normal(0.0005, 0.012, size=(lookback_days, len(tickers))),
+                            columns=tickers,
+                            index=pd.bdate_range("2025-01-01", periods=lookback_days))
+
+    monkeypatch.setattr(opt, "fetch_returns_for_tickers", returns)
+    monkeypatch.setattr(yf, "download", lambda *a, **k: pd.DataFrame())
 
 
 def _scores(n=12, n_tech=6):
@@ -55,42 +71,26 @@ def test_covariance_shrinkage_pulls_off_diagonals_toward_zero():
 
 
 # ---------------------------------------------------------------------------
-# finding 1: the constraint set is infeasible in a case the pipeline can produce
+# finding 1: a book the pipeline can produce, whose caps cannot all hold
 # ---------------------------------------------------------------------------
 
-def test_sector_cap_and_position_limits_are_mutually_infeasible():
+def test_sector_heavy_book_relaxes_the_sector_cap():
     """
-    apply_position_limits permits up to MAX_PER_SECTOR=6 names in one sector and
-    a floor of 8 positions. With max_weight=0.12 and sum(w) >= 0.95 that is
-    arithmetically impossible:
-
-        one sector <= 0.35, the other 2 names <= 2 * 0.12 = 0.24
-        maximum attainable sum = 0.59, required 0.95
-
-    So the solver returns `infeasible` and optimize_portfolio silently takes the
-    equal-weight fallback path - which produces a structurally different result
-    (no backtest, different optimization_params) with no warning.
+    apply_position_limits permits up to 6 names in one sector and a floor of 8
+    positions. With max_weight=0.12 and sector_cap=0.35 the most such a book can
+    deploy is 0.35 + 2 * 0.12 = 0.59, short of the required 0.95. The optimizer must
+    relax and still solve, not return `infeasible` and take the equal-weight path.
     """
-    n, k, max_weight, sector_cap = 8, 6, 0.12, 0.35
-    w = cp.Variable(n)
-    cons = [cp.sum(w) >= 0.95, cp.sum(w) <= 1.0, w >= 0.01, w <= max_weight,
-            cp.sum(w[:k]) <= sector_cap]
-    prob = cp.Problem(cp.Maximize(cp.sum(w)), cons)
-    prob.solve()
+    from src.optimizer import optimize_portfolio
 
-    assert prob.status == "infeasible"
-    assert sector_cap + (n - k) * max_weight < 0.95, "the arithmetic, spelled out"
+    scores = _scores(8, 6)
+    pf = optimize_portfolio("t", 10000, 0.12, 0.35, 8, 8,
+                            scores_data=scores, final_buys_data=_final_buys(scores))
 
-
-def test_twelve_positions_is_feasible():
-    """The same constraints are satisfiable at 12 positions, so the bug is size-dependent."""
-    n, k, max_weight, sector_cap = 12, 6, 0.12, 0.35
-    w = cp.Variable(n)
-    cons = [cp.sum(w) >= 0.95, cp.sum(w) <= 1.0, w >= 0.01, w <= max_weight,
-            cp.sum(w[:k]) <= sector_cap]
-    prob = cp.Problem(cp.Maximize(cp.sum(w)), cons)
-    prob.solve()
-    assert prob.status in ("optimal", "optimal_inaccurate")
+    assert pf["methodology"]["optimizer"] == "CVXPY", "should solve, not fall back"
+    assert pf["constraints"]["relaxed"]["sector_cap"]["requested"] == 0.35
+    tech = sum(a["weight"] for a in pf["allocations"] if a["sector"] == "Technology")
+    assert tech <= pf["constraints"]["sector_cap"] + 1e-3
 
 
 # ---------------------------------------------------------------------------

@@ -16,16 +16,6 @@ from evals import metrics as M
 BASELINE = "single_call"
 FLOOR = "random"
 
-ARM_BLURB = {
-    "full_debate": "bull + bear + regime + value in parallel, then judge (production)",
-    "single_call": "one call, same four lenses and same decision rule, no debate",
-    "judge_only": "judge prompt over the context directly (see caveat below)",
-    "debate_no_bear": "debate with the bear agent removed",
-    "debate_no_news": "production debate, news block suppressed",
-    "random": "uniform random score, no LLM (the floor)",
-}
-
-
 def _f(v, nd=3, pct=False, sign=False):
     if v is None:
         return "n/a"
@@ -111,10 +101,9 @@ def write_report(summary: dict) -> str:
       + str(cfg["n_tickers"]) + " tickers so the arms are compared on identical pairs. So the "
       "result answers *can the debate rank stocks*, which is a necessary condition for the "
       "product's claim, not the full claim.")
-    a("3. **The judge-only arm is not production's judge.** Production's judge sees only "
-      "the four agent memos and no data at all (`backend/main.py:1573`, comment: *\"no "
-      "metrics, no news\"*). With no memos there would be nothing to read, so this arm is "
-      "the judge prompt over the same context every other arm gets.")
+    a("3. **The judge-only arm is not production's judge.** Production's judge reads the "
+      "stock's data and the four agent memos. This arm runs the judge prompt over the "
+      "data alone, the same context every other arm gets.")
     a("4. **The prompts used to be thumbed toward buying, and were de-biased.** The "
       "judge prompt said \"You MUST issue ENTER verdicts\" and \"Lean toward ENTER\"; "
       "the bull was told to \"default to ENTER with 65-85 confidence\". A prescribed "
@@ -126,15 +115,12 @@ def write_report(summary: dict) -> str:
       "score-dispersion columns either way: an arm that says BUY to everything has no "
       "ranking information, and its rank correlation will be near zero for that reason "
       "rather than for a subtle one.")
-    a("5. **The agents see about 100 tokens.** Production's `metrics_context` "
-      "(`backend/main.py:1332`) passes the ticker, sector, price, the four "
-      "aggregate component scores, rank and tags. It passes NONE of the raw "
-      "metrics the scorer computed: `return_1m_pct`, `trend_slope_annualized`, "
-      "`volume_surge_ratio`, drawdown, margins all sit in "
-      "`score['technical_details']['raw_metrics']` and are never forwarded. "
-      "So a bull analyst instructed to cite specific data has almost no data to "
-      "cite. If the arms come out flat, this is the first thing to suspect, "
-      "ahead of anything about debate structure.")
+    a("5. **The agents see the scorer's raw metrics.** The context carries the four "
+      "component scores, the returns, trend, drawdown and volume figures behind them, a "
+      "short scoring rationale and a note on what a normal reading looks like. Until "
+      "`backend/main.py` forwarded those, the agents saw about 100 tokens of aggregate "
+      "scores and were asked to cite data they did not have; results from before that "
+      "change are not comparable.")
     a("6. **A difference inside the seed spread is not a result.** Every number below is "
       "mean ± sd across " + str(cfg["seeds"]) + " seeds with the [min, max] range. This "
       "report only calls something a win when the ranges do not overlap.")
@@ -204,7 +190,7 @@ def write_report(summary: dict) -> str:
             a("")
 
     if summary.get("skipped_arms"):
-        a("### Arms that did not run")
+        a("### Arms that did not run or were cut short")
         a("")
         for arm, why in summary["skipped_arms"].items():
             a("- `" + arm + "`: " + why)
