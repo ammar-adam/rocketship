@@ -130,3 +130,29 @@ export async function backendGet<T = unknown>(
     };
   }
 }
+
+/**
+ * Read the complete lines appended to a run's logs.txt since byte `offset`.
+ * Returns the offset to pass next time.
+ */
+export async function backendLogTail(
+  runId: string,
+  offset: number
+): Promise<{ lines: string[]; offset: number }> {
+  const response = await backendFetch(`/run/${runId}/artifact/logs.txt`, {
+    // identity: a byte range is only meaningful on the uncompressed file.
+    headers: { Range: `bytes=${offset}-`, 'Accept-Encoding': 'identity' },
+    cache: 'no-store',
+  });
+  // 416: nothing past `offset` yet. 404: no log yet.
+  if (!response.ok) return { lines: [], offset };
+
+  let bytes = Buffer.from(await response.arrayBuffer());
+  // 200 means the server ignored Range and sent the whole file.
+  if (response.status === 200) bytes = bytes.subarray(offset);
+
+  // Leave a half-written last line for the next read.
+  const end = bytes.lastIndexOf(0x0a) + 1;
+  const lines = bytes.subarray(0, end).toString('utf-8').split('\n').filter(l => l.trim());
+  return { lines, offset: offset + end };
+}

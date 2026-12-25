@@ -1,6 +1,11 @@
 import { NextRequest } from 'next/server';
 import { readArtifact, exists } from '@/src/lib/storage';
-import { useBackend, backendGet } from '@/src/lib/backend';
+import { useBackend, backendGet, backendLogTail } from '@/src/lib/backend';
+
+// Nothing more happens to a run in these stages until the user starts another one.
+const COMPLETED_STAGES = ['done', 'debate_ready', 'error', 'optimize_ready'];
+
+const POLL_MS = 1000;
 
 interface StatusData {
   runId: string;
@@ -33,9 +38,9 @@ export async function GET(
   const isBackendMode = useBackend();
 
   const encoder = new TextEncoder();
-  let lastLogContent = '';
+  let logOffset = 0; // bytes in backend mode, characters in legacy mode
   let lastStatusContent = '';
-  let intervalId: ReturnType<typeof setInterval> | null = null;
+  let pollId: ReturnType<typeof setTimeout> | null = null;
   let heartbeatId: ReturnType<typeof setInterval> | null = null;
   let closingTimeout: ReturnType<typeof setTimeout> | null = null;
   let isClosed = false;
@@ -54,7 +59,7 @@ export async function GET(
 
       const cleanup = () => {
         isClosed = true;
-        if (intervalId) clearInterval(intervalId);
+        if (pollId) clearTimeout(pollId);
         if (heartbeatId) clearInterval(heartbeatId);
         if (closingTimeout) clearTimeout(closingTimeout);
       };
@@ -89,25 +94,16 @@ export async function GET(
       const readNewLogs = async (): Promise<string[]> => {
         try {
           if (isBackendMode) {
-            // Proxy to Python backend
-            const result = await backendGet<string>(`/run/${runId}/artifact/logs.txt`);
-            if (result.ok && result.data) {
-              const content = typeof result.data === 'string' ? result.data : JSON.stringify(result.data);
-              if (content !== lastLogContent) {
-                const newLines = content.slice(lastLogContent.length).split('\n').filter(l => l.trim());
-                lastLogContent = content;
-                return newLines;
-              }
-            }
+            const tail = await backendLogTail(runId, logOffset);
+            logOffset = tail.offset;
+            return tail.lines;
           } else {
             // Legacy: local filesystem
             if (await exists(runId, 'logs.txt')) {
               const content = await readArtifact(runId, 'logs.txt');
-              if (content !== lastLogContent) {
-                const newLines = content.slice(lastLogContent.length).split('\n').filter(l => l.trim());
-                lastLogContent = content;
-                return newLines;
-              }
+              const newLines = content.slice(logOffset).split('\n').filter(l => l.trim());
+              logOffset = content.length;
+              return newLines;
             }
           }
         } catch (e) {
@@ -121,67 +117,40 @@ export async function GET(
       lastStatusContent = JSON.stringify(initialStatus);
       sendEvent('status', initialStatus);
 
-      // Send initial logs if any
-      try {
-        if (isBackendMode) {
-          const result = await backendGet<string>(`/run/${runId}/artifact/logs.txt`);
-          if (result.ok && result.data) {
-            const initialLogs = typeof result.data === 'string' ? result.data : JSON.stringify(result.data);
-            lastLogContent = initialLogs;
-            const lines = initialLogs.split('\n').filter(l => l.trim()).slice(-20);
-            for (const line of lines) {
-              sendEvent('log', line);
-            }
-          }
-        } else {
-          if (await exists(runId, 'logs.txt')) {
-            const initialLogs = await readArtifact(runId, 'logs.txt');
-            lastLogContent = initialLogs;
-            const lines = initialLogs.split('\n').filter(l => l.trim()).slice(-20);
-            for (const line of lines) {
-              sendEvent('log', line);
-            }
-          }
-        }
-      } catch {
-        // Logs not available yet
+      for (const line of (await readNewLogs()).slice(-20)) {
+        sendEvent('log', line);
       }
 
-      // Poll for updates every 500ms
-      intervalId = setInterval(async () => {
+      // Leave the stream open briefly so the last log lines still get out.
+      const closeIfCompleted = (stage: string) => {
+        if (isClosed || closingTimeout || !COMPLETED_STAGES.includes(stage)) return;
+        closingTimeout = setTimeout(() => {
+          cleanup();
+          try {
+            controller.close();
+          } catch {
+            // Already closed
+          }
+        }, 3000);
+      };
+      closeIfCompleted(initialStatus.stage);
+
+      // Each poll schedules the next, so a slow backend never has two in flight.
+      const poll = async () => {
         if (isClosed) return;
-
-        try {
-          // Check for status updates
-          const status = await readStatus();
-          const statusContent = JSON.stringify(status);
-          if (statusContent !== lastStatusContent) {
-            lastStatusContent = statusContent;
-            sendEvent('status', status);
-
-            // If done, debate_ready, or error, schedule close
-            const completedStages = ['done', 'debate_ready', 'error', 'optimize_ready'];
-            if (completedStages.includes(status.stage) && !closingTimeout) {
-              closingTimeout = setTimeout(() => {
-                cleanup();
-                try {
-                  controller.close();
-                } catch {
-                  // Already closed
-                }
-              }, 3000);
-            }
-          }
-
-          // Check for new log lines
-          const newLogs = await readNewLogs();
-          for (const line of newLogs) {
-            sendEvent('log', line);
-          }
-        } catch (e) {
-          console.error('Error in SSE poll:', e);
+        const status = await readStatus();
+        const statusContent = JSON.stringify(status);
+        if (statusContent !== lastStatusContent) {
+          lastStatusContent = statusContent;
+          sendEvent('status', status);
+          closeIfCompleted(status.stage);
         }
-      }, 500);
+        for (const line of await readNewLogs()) {
+          sendEvent('log', line);
+        }
+        if (!isClosed) pollId = setTimeout(poll, POLL_MS);
+      };
+      pollId = setTimeout(poll, POLL_MS);
 
       // Heartbeat every 2 seconds so UI knows connection is alive
       heartbeatId = setInterval(() => {
@@ -197,7 +166,7 @@ export async function GET(
 
     cancel() {
       isClosed = true;
-      if (intervalId) clearInterval(intervalId);
+      if (pollId) clearTimeout(pollId);
       if (heartbeatId) clearInterval(heartbeatId);
       if (closingTimeout) clearTimeout(closingTimeout);
     }

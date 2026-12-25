@@ -65,12 +65,11 @@ COPY backend/data/ /app/backend_data/
 # Create data directory for runs (Fly.io volume will mount here)
 RUN mkdir -p /data/runs
 
-# Cache directory for yfinance
-RUN mkdir -p /app/cache
-
 # Environment
 ENV PYTHONUNBUFFERED=1
 ENV DATA_DIR=/data
+# On the volume: the machine scales to zero, which discards the rest of the disk.
+ENV CACHE_DIR=/data/cache
 ENV PORT=8000
 
 # Health check

@@ -109,12 +109,17 @@ def neutralise_quality_score():
         }
 
     rs.compute_quality_score = _neutral
+    score_as_of.cache_clear()  # rows scored before the patch are not neutral
     return _QUALITY_NEUTRAL_NOTE
 
 
+@lru_cache(maxsize=None)
 def score_as_of(ticker: str, as_of: str) -> dict:
     """
     Run the product's RocketScore over the as-of window.
+
+    Deterministic, and every arm and seed asks for the same pairs, so it is
+    cached. The row is shared between callers: treat it as read-only.
 
     Returns a row shaped like an entry of the product's rocket_scores.json, so
     the same context builder can feed it to the agents.

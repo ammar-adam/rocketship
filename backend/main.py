@@ -13,6 +13,7 @@ import os
 import json
 import asyncio
 import re
+import threading
 from datetime import datetime, UTC, timedelta
 from typing import Optional, List, Dict, Any
 from concurrent.futures import ThreadPoolExecutor
@@ -21,6 +22,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, BackgroundTasks, HTTPException, Request
 from fastapi.responses import JSONResponse, FileResponse
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel, Field
 import uvicorn
 
@@ -49,6 +51,14 @@ DEEPSEEK_THINKING = {"type": "disabled"}
 # falling through to the forced-buy floor. Below this, individual failures still
 # degrade to HOLD as before.
 LLM_FAILURE_ABORT_RATE = float(os.environ.get("LLM_FAILURE_ABORT_RATE", "0.5"))
+
+# Stocks debated at the same time. Each one fans out to 4 analysts, so 4 means at
+# most 16 requests in flight; the eval harness runs 6 stocks (24) against the
+# same API.
+DEBATE_CONCURRENCY = max(1, int(os.environ.get("DEBATE_CONCURRENCY", "4")))
+TICKER_TIMEOUT_S = 60.0  # hard limit per stock: news + analysts + judge
+JUDGE_TIMEOUT_S = 25.0
+CALLS_PER_DEBATE = 5     # bull, bear, regime, value, judge
 
 # Thread pool for CPU-bound work
 executor = ThreadPoolExecutor(max_workers=4)
@@ -150,6 +160,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# rocket_scores.json is over 1 MB of repetitive JSON.
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
+
 
 # ============================================================================
 # Helper Functions
@@ -170,8 +183,9 @@ def write_artifact(run_id: str, filename: str, data: str):
     filepath = os.path.join(run_dir, filename)
     os.makedirs(os.path.dirname(filepath), exist_ok=True)
 
-    # Atomic write
-    temp_path = filepath + ".tmp"
+    # Atomic write. The temp name is per thread: the API and a pipeline can both be
+    # writing status.json, and with a shared name one renames the other's file away.
+    temp_path = f"{filepath}.{threading.get_ident()}.tmp"
     with open(temp_path, 'w') as f:
         f.write(data)
         f.flush()
@@ -277,7 +291,7 @@ def run_rocketscore_pipeline(run_id: str, mode: str, tickers: Optional[List[str]
         sys.path.insert(0, os.path.dirname(app_dir))
 
     try:
-        from src.data_fetcher import fetch_ohlcv
+        from src.data_fetcher import fetch_ohlcv, network_fetches, prune_cache
         from src.signals import compute_signals
         from src.rocket_score import compute_rocket_score
         from src.universe import get_universe, get_sector
@@ -352,6 +366,9 @@ def run_rocketscore_pipeline(run_id: str, mode: str, tickers: Optional[List[str]
 
         import time as _time
 
+        prune_cache()
+        fetches_at_last_pause = network_fetches()
+
         for i, ticker in enumerate(ticker_list):
             try:
                 # Update status before each ticker
@@ -363,8 +380,10 @@ def run_rocketscore_pipeline(run_id: str, mode: str, tickers: Optional[List[str]
                 })
                 append_log(run_id, f"[{i+1}/{len(ticker_list)}] Analyzing {ticker}...")
 
-                # Rate limiting pause every 50 tickers to avoid Yahoo rate limits
-                if i > 0 and i % 50 == 0:
+                # Rate limiting pause every 50 tickers to avoid Yahoo rate limits.
+                # Pointless when those tickers all came from today's cache.
+                if i > 0 and i % 50 == 0 and network_fetches() > fetches_at_last_pause:
+                    fetches_at_last_pause = network_fetches()
                     append_log(run_id, f"Brief pause at {i} tickers to avoid rate limiting...")
                     _time.sleep(2)
 
@@ -856,8 +875,6 @@ def run_debate_pipeline(run_id: str, extras: Optional[List[str]] = None):
         sys.path.insert(0, os.path.dirname(app_dir))
 
     try:
-        import httpx
-
         append_log(run_id, "Debate pipeline started")
 
         # Load rocket_scores.json
@@ -898,10 +915,8 @@ def run_debate_pipeline(run_id: str, extras: Optional[List[str]] = None):
         # Check for API key
         api_key = os.environ.get("DEEPSEEK_API_KEY", "")
         api_url = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
-        use_real_debate = len(api_key) >= 20
-
-        if not use_real_debate:
-            append_log(run_id, "WARNING: DEEPSEEK_API_KEY not configured. Using mock debate.")
+        if len(api_key) < 20:
+            raise ValueError("DEEPSEEK_API_KEY is not configured. The debate cannot run without it.")
 
         llm_calls_total = 0
         llm_failures_total = 0
@@ -915,304 +930,22 @@ def run_debate_pipeline(run_id: str, extras: Optional[List[str]] = None):
             "byTicker": {}
         }
 
-        # Run debate for each candidate
-        for i, candidate in enumerate(candidates):
-            ticker = candidate['ticker']
-            score = ticker_scores.get(ticker)
-
-            if not score:
-                append_log(run_id, f"[{ticker}] ERROR: Score data not found, skipping")
+        # Debate every candidate, several at a time. Results come back in candidate
+        # order, so the summary does not depend on which stock finished first.
+        results = asyncio.run(
+            debate_candidates(run_id, candidates, ticker_scores, api_key, api_url)
+        )
+        for candidate, result in zip(candidates, results):
+            if result is None:  # no score data
                 continue
-
-            # Check skipped set before starting this ticker (user may have clicked Skip)
-            skipped_set = read_skipped_set(run_id)
-            if ticker in skipped_set:
-                append_log(run_id, f"[{ticker}] skipped by user")
-                write_artifact(run_id, f"debate/{ticker}_skipped.json", json.dumps({
-                    "ticker": ticker,
-                    "skipped": True,
-                    "reason": "user",
-                    "timestamp": datetime.now(UTC).isoformat().replace('+00:00', 'Z')
-                }, indent=2))
+            ticker = candidate["ticker"]
+            entry = result["entry"]
+            llm_calls_total += result["calls"]
+            llm_failures_total += result["failures"]
+            summary["byTicker"][ticker] = entry
+            summary[entry["verdict"].lower()].append(ticker)
+            if entry.get("skipped"):
                 summary["skipped"].append(ticker)
-                summary["byTicker"][ticker] = {
-                    "verdict": "HOLD",
-                    "confidence": 0,
-                    "rocket_score": score['rocket_score'],
-                    "rocket_rank": rank_map.get(ticker),
-                    "sector": score.get('sector', 'Unknown'),
-                    "tags": [],
-                    "selection_group": candidate['selection_group'],
-                    "skipped": True
-                }
-                summary["hold"].append(ticker)
-                write_status(run_id, "debate", {
-                    "done": i + 1,
-                    "total": len(candidates),
-                    "current": None,
-                    "substep": "skipped",
-                    "substep_done": 6,
-                    "substep_total": 6,
-                    "message": f"Skipped {ticker} ({i + 1}/{len(candidates)})"
-                }, skipped=list(skipped_set))
-                continue
-
-            write_status(run_id, "debate", {
-                "done": i,
-                "total": len(candidates),
-                "current": ticker,
-                "substep": "starting",
-                "substep_done": 0,
-                "substep_total": 6,
-                "message": f"Analyzing {ticker} ({i + 1}/{len(candidates)})"
-            }, skipped=list(read_skipped_set(run_id)))
-
-            try:
-                if use_real_debate:
-                    # Check skip AGAIN right before starting debate (user may have clicked during previous ticker)
-                    if ticker in read_skipped_set(run_id):
-                        append_log(run_id, f"[{ticker}] skipped by user (detected before debate start)")
-                        raise ValueError("Ticker skipped by user")
-                    
-                    # Wrap in timeout to prevent infinite hangs (20s max per ticker — unblock skip ASAP)
-                    try:
-                        debate = asyncio.run(asyncio.wait_for(
-                            run_single_debate_with_news(
-                                run_id, ticker, score, candidate, api_key, api_url, i, len(candidates)
-                            ),
-                            timeout=60.0  # Global timeout per ticker (agents run in parallel, then judge)
-                        ))
-                    except asyncio.TimeoutError:
-                        # Check if skipped before treating as timeout
-                        if ticker in read_skipped_set(run_id):
-                            append_log(run_id, f"[{ticker}] Debate timeout but ticker was skipped - treating as skip")
-                            raise ValueError("Ticker skipped by user")
-                        else:
-                            append_log(run_id, f"[{ticker}] Debate timeout after 20s - treating as error")
-                            raise
-                else:
-                    # Mock debate with realistic structure
-                    verdict = 'BUY' if score['rocket_score'] >= 70 else ('HOLD' if score['rocket_score'] >= 50 else 'SELL')
-                    confidence = min(85, max(20, int(score['rocket_score'])))
-
-                    debate = {
-                        "ticker": ticker,
-                        "inputs": {
-                            "metrics": {
-                                "rocket_score": score['rocket_score'],
-                                "rank": candidate['rank'],
-                                "sector": score.get('sector', 'Unknown'),
-                                "technical_score": score.get('technical_score', 0),
-                                "volume_score": score.get('volume_score', 0),
-                                "quality_score": score.get('quality_score', 0),
-                                "macro_score": score.get('macro_score', 0)
-                            },
-                            "news": {"articles": [], "error": "Mock mode"}
-                        },
-                        "agents": {
-                            "bull": {
-                                "agent": "bull",
-                                "thesis": f"Strong momentum and sector tailwinds support {ticker}",
-                                "key_points": [{"claim": "Technical strength", "evidence": f"RocketScore {score['rocket_score']:.1f}", "source": "metrics"}],
-                                "verdict": verdict,
-                                "confidence": confidence
-                            },
-                            "bear": {
-                                "agent": "bear",
-                                "thesis": f"Valuation and macro risks warrant caution on {ticker}",
-                                "key_points": [{"claim": "Market uncertainty", "evidence": "Macro conditions", "source": "regime"}],
-                                "risks": [{"risk": "Sector rotation", "why": "Rate sensitivity", "monitoring_metric": "10Y yield"}],
-                                "verdict": "HOLD" if verdict == "BUY" else verdict,
-                                "confidence": max(30, 100 - confidence)
-                            },
-                            "regime": {
-                                "agent": "regime",
-                                "thesis": "Current regime is neutral with sector-specific opportunities",
-                                "regime_classification": "neutral",
-                                "sector_positioning": f"{score.get('sector', 'Unknown')} neutral",
-                                "confidence": 60
-                            },
-                            "value": {
-                                "agent": "value",
-                                "thesis": f"Valuation is {'attractive' if score['rocket_score'] >= 60 else 'stretched'} at current levels",
-                                "flow_assessment": "neutral",
-                                "margin_of_safety": "medium" if score['rocket_score'] >= 60 else "low",
-                                "verdict": verdict,
-                                "confidence": confidence
-                            }
-                        },
-                        "judge": {
-                            "verdict": verdict,
-                            "confidence": confidence,
-                            "reasoning": f"Mock verdict based on RocketScore of {score['rocket_score']:.1f}. Configure DEEPSEEK_API_KEY for real AI analysis.",
-                            "agreed_with": {"bull": ["momentum"], "bear": [], "regime": ["neutral stance"], "value": []},
-                            "rejected": {"bull": [], "bear": ["excessive pessimism"], "regime": [], "value": []},
-                            "where_agents_disagreed_most": ["risk assessment", "valuation multiple"],
-                            "rocket_score_rank_review": f"Rank #{candidate['rank']} {'justified' if score['rocket_score'] >= 60 else 'may be overstated'}",
-                            "tags": score.get('tags', [])[:4]
-                        },
-                        "final": {
-                            "verdict": verdict,
-                            "confidence": confidence,
-                            "reasons": [f"RocketScore: {score['rocket_score']:.1f}", f"Rank: #{candidate['rank']}", f"Sector: {score.get('sector', 'Unknown')}"]
-                        },
-                        "createdAt": datetime.now(UTC).isoformat().replace('+00:00', 'Z'),
-                        "selection_group": candidate['selection_group'],
-                        "warnings": ["Mock debate - configure DEEPSEEK_API_KEY for real analysis"]
-                    }
-
-                # If ticker was skipped by user while in-flight, ignore late result (do not overwrite)
-                skipped_now = read_skipped_set(run_id)
-                if ticker in skipped_now:
-                    append_log(run_id, f"[{ticker}] skipped by user (late result ignored)")
-                    write_artifact(run_id, f"debate/{ticker}_skipped.json", json.dumps({
-                        "ticker": ticker,
-                        "skipped": True,
-                        "reason": "user",
-                        "timestamp": datetime.now(UTC).isoformat().replace('+00:00', 'Z')
-                    }, indent=2))
-                    summary["skipped"].append(ticker)
-                    summary["byTicker"][ticker] = {
-                        "verdict": "HOLD",
-                        "confidence": 0,
-                        "rocket_score": score['rocket_score'],
-                        "rocket_rank": rank_map.get(ticker),
-                        "sector": score.get('sector', 'Unknown'),
-                        "tags": [],
-                        "selection_group": candidate['selection_group'],
-                        "skipped": True
-                    }
-                    summary["hold"].append(ticker)
-                    write_status(run_id, "debate", {
-                        "done": i + 1,
-                        "total": len(candidates),
-                        "current": None,
-                        "substep": "skipped",
-                        "substep_done": 6,
-                        "substep_total": 6,
-                        "message": f"Skipped {ticker} ({i + 1}/{len(candidates)})"
-                    }, skipped=list(skipped_now))
-                    continue
-
-                _health = debate.get('llm_health') or {}
-                llm_calls_total += int(_health.get('calls', 0))
-                llm_failures_total += int(_health.get('failures', 0))
-
-                # Extract verdict from judge
-                judge = debate.get('judge', {})
-                verdict_raw = (judge.get('verdict') or 'HOLD').upper()
-                # Normalize verdict
-                if verdict_raw in ('ENTER', 'BUY'):
-                    verdict = 'BUY'
-                elif verdict_raw in ('EXIT', 'SELL', 'WAIT'):
-                    verdict = 'SELL'
-                else:
-                    verdict = 'HOLD'
-
-                confidence = judge.get('confidence', 50)
-                tags = (judge.get('tags') or score.get('tags', []))[:4]
-
-                # Write debate file
-                write_artifact(run_id, f"debate/{ticker}.json", json.dumps(debate, indent=2))
-
-                # Update summary
-                summary['byTicker'][ticker] = {
-                    "verdict": verdict,
-                    "confidence": confidence,
-                    "rocket_score": score['rocket_score'],
-                    "rocket_rank": rank_map.get(ticker),
-                    "sector": score.get('sector', 'Unknown'),
-                    "tags": tags,
-                    "selection_group": candidate['selection_group']
-                }
-
-                if verdict == 'BUY':
-                    summary['buy'].append(ticker)
-                elif verdict == 'HOLD':
-                    summary['hold'].append(ticker)
-                else:
-                    summary['sell'].append(ticker)
-
-                append_log(run_id, f"[{ticker}] Completed: {verdict} ({confidence}%)")
-                
-                # Update progress after completion
-                write_status(run_id, "debate", {
-                    "done": i + 1,
-                    "total": len(candidates),
-                    "current": None,
-                    "substep": "complete",
-                    "substep_done": 6,
-                    "substep_total": 6,
-                    "message": f"Completed {ticker} ({i + 1}/{len(candidates)})"
-                }, skipped=list(read_skipped_set(run_id)))
-
-            except Exception as e:
-                error_str = str(e)[:200]
-                # Check if this was a skip (not a real error)
-                skipped_now = read_skipped_set(run_id)
-                if ticker in skipped_now and "skipped by user" in error_str.lower():
-                    # Ticker was skipped - handle as skip, not error
-                    append_log(run_id, f"[{ticker}] skipped by user (exception caught)")
-                    write_artifact(run_id, f"debate/{ticker}_skipped.json", json.dumps({
-                        "ticker": ticker,
-                        "skipped": True,
-                        "reason": "user",
-                        "timestamp": datetime.now(UTC).isoformat().replace('+00:00', 'Z')
-                    }, indent=2))
-                    summary["skipped"].append(ticker)
-                    summary["byTicker"][ticker] = {
-                        "verdict": "HOLD",
-                        "confidence": 0,
-                        "rocket_score": score['rocket_score'],
-                        "rocket_rank": rank_map.get(ticker),
-                        "sector": score.get('sector', 'Unknown'),
-                        "tags": [],
-                        "selection_group": candidate['selection_group'],
-                        "skipped": True
-                    }
-                    summary["hold"].append(ticker)
-                    write_status(run_id, "debate", {
-                        "done": i + 1,
-                        "total": len(candidates),
-                        "current": None,
-                        "substep": "skipped",
-                        "substep_done": 6,
-                        "substep_total": 6,
-                        "message": f"Skipped {ticker} ({i + 1}/{len(candidates)})"
-                    }, skipped=list(skipped_now))
-                    continue
-                
-                # Real error
-                append_log(run_id, f"[{ticker}] FAILED: {error_str}")
-                write_artifact(run_id, f"debate/{ticker}_error.json", json.dumps({
-                    "ticker": ticker,
-                    "error": error_str,
-                    "timestamp": datetime.now(UTC).isoformat().replace('+00:00', 'Z')
-                }, indent=2))
-                
-                # Update progress even on error
-                write_status(run_id, "debate", {
-                    "done": i + 1,
-                    "total": len(candidates),
-                    "current": None,
-                    "substep": "error",
-                    "substep_done": 0,
-                    "substep_total": 6,
-                    "message": f"Failed {ticker} ({i + 1}/{len(candidates)})"
-                }, skipped=list(read_skipped_set(run_id)))
-
-                # Add to HOLD on error so we still have an entry
-                summary['byTicker'][ticker] = {
-                    "verdict": "HOLD",
-                    "confidence": 0,
-                    "rocket_score": score['rocket_score'],
-                    "rocket_rank": rank_map.get(ticker),
-                    "sector": score.get('sector', 'Unknown'),
-                    "tags": [],
-                    "selection_group": candidate['selection_group'],
-                    "error": error_str
-                }
-                summary['hold'].append(ticker)
 
         # Snapshot what the judge ACTUALLY said, before the forced-buy floor
         # rewrites verdicts. debate_summary.json used to be written here and then
@@ -1327,25 +1060,162 @@ def run_debate_pipeline(run_id: str, extras: Optional[List[str]] = None):
         }, errors=[error_str])
 
 
-async def run_single_debate_with_news(
-    run_id: str, ticker: str, score: dict, candidate: dict,
-    api_key: str, api_url: str, stock_idx: int, total_stocks: int
-) -> dict:
-    """Run debate for a single ticker with news context and detailed prompts."""
-    import httpx
+class TickerSkipped(Exception):
+    """The user skipped this stock. Not a failure."""
 
-    API_TIMEOUT = 30.0  # Increased for detailed responses
 
-    def update_substep(substep_done: int, substep_name: str):
-        write_status(run_id, "debate", {
-            "done": stock_idx,
-            "total": total_stocks,
-            "current": ticker,
-            "substep": substep_name,
+class DebateProgress:
+    """Folds several in-flight stocks into the single-ticker shape of status.json."""
+
+    def __init__(self, run_id: str, total: int):
+        self.run_id = run_id
+        self.total = total
+        self.done = 0
+        self.active: Dict[str, tuple] = {}  # ticker -> (substep_done, substep), oldest first
+
+    def update(self, ticker: str, substep_done: int, substep: str):
+        self.active[ticker] = (substep_done, substep)
+        self._write(f"{ticker}: {substep} ({substep_done}/6)")
+
+    def finish(self, ticker: str, outcome: str):
+        self.active.pop(ticker, None)
+        self.done += 1
+        self._write(f"{outcome} {ticker} ({self.done}/{self.total})", idle_substep=outcome.lower())
+
+    def _write(self, message: str, idle_substep: str = "starting"):
+        skipped = read_skipped_set(self.run_id)
+        # The UI shows, and its Skip button targets, one stock: the oldest running.
+        current = next((t for t in self.active if t not in skipped), None)
+        substep_done, substep = self.active.get(current, (6, idle_substep))
+        write_status(self.run_id, "debate", {
+            "done": self.done,
+            "total": self.total,
+            "current": current,
+            "substep": substep,
             "substep_done": substep_done,
             "substep_total": 6,
-            "message": f"{ticker}: {substep_name} ({substep_done}/6)"
-        })
+            "message": message
+        }, skipped=list(skipped))
+
+
+async def debate_candidates(
+    run_id: str, candidates: List[Dict], ticker_scores: Dict[str, Dict],
+    api_key: str, api_url: str
+) -> List[Optional[Dict]]:
+    """
+    Debate candidates DEBATE_CONCURRENCY at a time, returned in candidate order.
+
+    Each result is {"entry", "calls", "failures"}, where entry is the ticker's row
+    in debate_summary.json, or None when the candidate has no score data.
+    """
+    import httpx
+
+    progress = DebateProgress(run_id, len(candidates))
+    slots = asyncio.Semaphore(DEBATE_CONCURRENCY)
+
+    async def one(candidate: Dict) -> Optional[Dict]:
+        ticker = candidate["ticker"]
+        score = ticker_scores.get(ticker)
+        if not score:
+            append_log(run_id, f"[{ticker}] ERROR: Score data not found, skipping")
+            return None
+
+        entry = {
+            "verdict": "HOLD",
+            "confidence": 0,
+            "rocket_score": score["rocket_score"],
+            "rocket_rank": candidate["rank"],
+            "sector": score.get("sector", "Unknown"),
+            "tags": [],
+            "selection_group": candidate["selection_group"],
+        }
+
+        async with slots:
+            try:
+                debate = await debate_with_deadline(
+                    run_id, ticker, score, candidate, api_key, api_url, client,
+                    len(candidates), progress
+                )
+                # Inside the try: a malformed judge field must fail this stock, not
+                # the whole run.
+                judge = debate["judge"]
+                verdict = debate["final"]["verdict"]
+                confidence = judge.get("confidence", 50)
+                tags = (judge.get("tags") or score.get("tags", []))[:4]
+                write_artifact(run_id, f"debate/{ticker}.json", json.dumps(debate, indent=2))
+                append_log(run_id, f"[{ticker}] Completed: {verdict} ({confidence}%)")
+                progress.finish(ticker, "Completed")
+                return {"entry": {**entry, "verdict": verdict, "confidence": confidence, "tags": tags},
+                        **debate["llm_health"]}
+            except TickerSkipped:
+                append_log(run_id, f"[{ticker}] skipped by user")
+                write_artifact(run_id, f"debate/{ticker}_skipped.json", json.dumps({
+                    "ticker": ticker,
+                    "skipped": True,
+                    "reason": "user",
+                    "timestamp": datetime.now(UTC).isoformat().replace('+00:00', 'Z')
+                }, indent=2))
+                progress.finish(ticker, "Skipped")
+                return {"entry": {**entry, "skipped": True}, "calls": 0, "failures": 0}
+            except Exception as e:
+                error_str = str(e)[:200] or type(e).__name__
+                append_log(run_id, f"[{ticker}] FAILED: {error_str}")
+                write_artifact(run_id, f"debate/{ticker}_error.json", json.dumps({
+                    "ticker": ticker,
+                    "error": error_str,
+                    "timestamp": datetime.now(UTC).isoformat().replace('+00:00', 'Z')
+                }, indent=2))
+                progress.finish(ticker, "Failed")
+                # Counts against LLM health: a stock that produced no opinion must
+                # not look like five healthy calls, or like none at all.
+                return {"entry": {**entry, "error": error_str},
+                        "calls": CALLS_PER_DEBATE, "failures": CALLS_PER_DEBATE}
+
+    # One client for the whole run, so connections are reused.
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=5.0, read=25.0, write=5.0, pool=5.0)
+    ) as client:
+        return await asyncio.gather(*(one(c) for c in candidates))
+
+
+async def debate_with_deadline(
+    run_id: str, ticker: str, score: dict, candidate: dict,
+    api_key: str, api_url: str, client, total_stocks: int, progress: DebateProgress
+) -> dict:
+    """
+    Run one debate, cancelling its in-flight requests if the user skips the stock
+    (TickerSkipped) or TICKER_TIMEOUT_S passes (TimeoutError).
+    """
+    if ticker in read_skipped_set(run_id):
+        raise TickerSkipped(ticker)
+
+    task = asyncio.create_task(run_single_debate_with_news(
+        run_id, ticker, score, candidate, api_key, api_url, client, total_stocks, progress
+    ))
+    deadline = asyncio.get_running_loop().time() + TICKER_TIMEOUT_S
+    try:
+        while True:
+            await asyncio.wait({task}, timeout=1.0)
+            if ticker in read_skipped_set(run_id):
+                raise TickerSkipped(ticker)
+            if task.done():
+                return task.result()
+            if asyncio.get_running_loop().time() >= deadline:
+                raise TimeoutError(f"Debate timeout after {TICKER_TIMEOUT_S:.0f}s")
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def run_single_debate_with_news(
+    run_id: str, ticker: str, score: dict, candidate: dict,
+    api_key: str, api_url: str, client, total_stocks: int, progress: DebateProgress
+) -> dict:
+    """Run debate for a single ticker with news context and detailed prompts."""
+
+    def update_substep(substep_done: int, substep_name: str):
+        progress.update(ticker, substep_done, substep_name)
 
     # Step 1: Fetch news (with hard timeout in fetch_news_for_ticker)
     update_substep(0, "Fetching news")
@@ -1358,12 +1228,6 @@ async def run_single_debate_with_news(
 
     # Cache news for this ticker
     write_artifact(run_id, f"news/{ticker}.json", json.dumps(news_data, indent=2))
-
-    # Check if ticker was skipped after news fetch (user may have clicked Skip)
-    if ticker in read_skipped_set(run_id):
-        append_log(run_id, f"[{ticker}] skipped by user (after news fetch)")
-        # Return early - debate loop will handle skipped state
-        raise ValueError("Ticker skipped by user")
 
     # Build comprehensive context
     metrics_context = {
@@ -1437,210 +1301,69 @@ async def run_single_debate_with_news(
 
 {news_context}"""
 
-    async def call_agent(agent_type: str, prompt: str, user_context: str = None) -> dict:
-        """Call agent with timeout, retry, heartbeat, and logging. Checks skipped set periodically."""
-        if user_context is None:
-            user_context = full_context
-        
-        # Check if ticker was skipped before starting
-        if ticker in read_skipped_set(run_id):
-            append_log(run_id, f"[{ticker}] {agent_type} agent skipped (ticker in skipped set)")
+    async def call_agent(agent_type: str, prompt: str, user_context: str = full_context) -> dict:
+        """
+        One LLM call. Any failure becomes a memo with a non-empty "error", with no
+        retry. Cancellation (skip or deadline) propagates and drops the request.
+        """
+        append_log(run_id, f"[{ticker}] Starting {agent_type} agent...")
+        loop = asyncio.get_running_loop()
+        start_time = loop.time()
+
+        async def heartbeat():
+            while True:
+                await asyncio.sleep(3.0)
+                append_log(run_id, f"[{ticker}] Still waiting on {agent_type}... "
+                                   f"elapsed={int(loop.time() - start_time)}s")
+
+        heartbeat_task = asyncio.create_task(heartbeat())
+        try:
+            response = await client.post(
+                f"{api_url}/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json={
+                    "model": DEEPSEEK_MODEL,
+                    "messages": [
+                        {"role": "system", "content": prompt},
+                        {"role": "user", "content": user_context}
+                    ],
+                    "temperature": 0.4,
+                    "max_tokens": 2400,
+                    "response_format": {"type": "json_object"},
+                    "thinking": DEEPSEEK_THINKING
+                }
+            )
+            response.raise_for_status()
+            content = response.json()["choices"][0]["message"]["content"]
+            parsed = safe_parse_json(content, agent_type)
+            parsed["raw"] = content
+            append_log(run_id, f"[{ticker}] {agent_type} agent complete "
+                               f"(elapsed={int(loop.time() - start_time)}s)")
+            return parsed
+        except Exception as e:
+            # httpx timeouts have an empty str(); an empty "error" would be
+            # counted as a healthy call.
+            error_msg = str(e)[:200] or type(e).__name__
+            append_log(run_id, f"[{ticker}] {agent_type} agent failed: {error_msg}")
             return {
                 "agent": agent_type,
-                "raw": "Skipped by user",
+                "raw": error_msg,
                 "parsed": None,
-                "error": "Skipped by user",
-                "thesis": f"{agent_type} agent skipped"
+                "error": error_msg,
+                "thesis": f"Agent failed: {error_msg[:100]}"
             }
-        
-        AGENT_TIMEOUT = 25.0  # Per-agent timeout (increased to allow fuller responses)
-        MAX_RETRIES = 0  # No retries - fail fast if timeout
-        HEARTBEAT_INTERVAL = 3.0  # Check skipped every 3s (very aggressive)
-        
-        append_log(run_id, f"[{ticker}] Starting {agent_type} agent...")
-        start_time = asyncio.get_event_loop().time()
-        
-        for attempt in range(MAX_RETRIES + 1):
-            try:
-                # Start heartbeat task
-                heartbeat_task = None
-                heartbeat_stop = asyncio.Event()
-                
-                async def heartbeat():
-                    elapsed = 0
-                    while not heartbeat_stop.is_set():
-                        await asyncio.sleep(HEARTBEAT_INTERVAL)
-                        if not heartbeat_stop.is_set():
-                            # Check if ticker was skipped during wait - raise exception to cancel immediately
-                            if ticker in read_skipped_set(run_id):
-                                append_log(run_id, f"[{ticker}] {agent_type} agent cancelled (ticker skipped during wait)")
-                                heartbeat_stop.set()
-                                # Raise exception to cancel the HTTP request
-                                raise asyncio.CancelledError(f"Ticker {ticker} skipped by user")
-                            elapsed += HEARTBEAT_INTERVAL
-                            append_log(run_id, f"[{ticker}] Still waiting on {agent_type}... elapsed={int(elapsed)}s")
-                
-                heartbeat_task = asyncio.create_task(heartbeat())
-                
-                try:
-                    # Use stricter timeout: connect + read combined
-                    timeout_config = httpx.Timeout(connect=5.0, read=AGENT_TIMEOUT, write=5.0, pool=5.0)
-                    async with httpx.AsyncClient(timeout=timeout_config) as client:
-                        # Check skipped one more time right before the call
-                        if ticker in read_skipped_set(run_id):
-                            raise asyncio.CancelledError(f"Ticker {ticker} skipped by user")
-                        
-                        response = await client.post(
-                            f"{api_url}/chat/completions",
-                            headers={"Authorization": f"Bearer {api_key}"},
-                            json={
-                                "model": DEEPSEEK_MODEL,
-                                "messages": [
-                                    {"role": "system", "content": prompt},
-                                    {"role": "user", "content": user_context}
-                                ],
-                                "temperature": 0.4,
-                                "max_tokens": 2400,
-                                "response_format": {"type": "json_object"},
-                                "thinking": DEEPSEEK_THINKING
-                            }
-                        )
-                        response.raise_for_status()
-                        result = response.json()
-                        content = result["choices"][0]["message"]["content"]
-                        
-                        # Check if ticker was skipped while waiting for response
-                        if ticker in read_skipped_set(run_id):
-                            append_log(run_id, f"[{ticker}] {agent_type} agent result ignored (ticker skipped)")
-                            # Stop heartbeat
-                            heartbeat_stop.set()
-                            if heartbeat_task:
-                                heartbeat_task.cancel()
-                                try:
-                                    await heartbeat_task
-                                except asyncio.CancelledError:
-                                    pass
-                            return {
-                                "agent": agent_type,
-                                "raw": "Skipped by user",
-                                "parsed": None,
-                                "error": "Skipped by user",
-                                "thesis": f"{agent_type} agent skipped"
-                            }
-                        
-                        # Stop heartbeat
-                        heartbeat_stop.set()
-                        if heartbeat_task:
-                            heartbeat_task.cancel()
-                            try:
-                                await heartbeat_task
-                            except asyncio.CancelledError:
-                                pass
-                        
-                        elapsed = int(asyncio.get_event_loop().time() - start_time)
-                        append_log(run_id, f"[{ticker}] {agent_type} agent complete (elapsed={elapsed}s)")
-                        
-                        parsed = safe_parse_json(content, agent_type)
-                        parsed["raw"] = content
-                        return parsed
-                        
-                except (asyncio.TimeoutError, asyncio.CancelledError) as e:
-                    heartbeat_stop.set()
-                    if heartbeat_task:
-                        heartbeat_task.cancel()
-                        try:
-                            await heartbeat_task
-                        except asyncio.CancelledError:
-                            pass
-                    
-                    # If cancelled due to skip, propagate immediately
-                    if isinstance(e, asyncio.CancelledError) and "skipped" in str(e).lower():
-                        raise e
-                    
-                    elapsed = int(asyncio.get_event_loop().time() - start_time)
-                    error_msg = f"Timeout after {elapsed}s"
-                    append_log(run_id, f"[{ticker}] {agent_type} agent timeout: {error_msg}")
-                    
-                    # No retries - fail fast
-                    return {
-                        "agent": agent_type,
-                        "raw": f"Timeout: {error_msg}",
-                        "parsed": None,
-                        "error": error_msg,
-                        "thesis": f"{agent_type} agent timeout after {elapsed}s"
-                    }
-                        
-            except asyncio.CancelledError as e:
-                # Propagate skip cancellation immediately
-                if "skipped" in str(e).lower():
-                    raise e
-                # Otherwise treat as error
-                elapsed = int(asyncio.get_event_loop().time() - start_time)
-                error_msg = str(e)[:200]
-                append_log(run_id, f"[{ticker}] {agent_type} agent cancelled: {error_msg}")
-                return {
-                    "agent": agent_type,
-                    "raw": str(e),
-                    "parsed": None,
-                    "error": error_msg,
-                    "thesis": f"Agent cancelled: {str(e)[:100]}"
-                }
-            except Exception as e:
-                elapsed = int(asyncio.get_event_loop().time() - start_time)
-                error_msg = str(e)[:200]
-                append_log(run_id, f"[{ticker}] {agent_type} agent failed: {error_msg}")
-                
-                # No retries - fail fast
-                return {
-                    "agent": agent_type,
-                    "raw": str(e),
-                    "parsed": None,
-                    "error": error_msg,
-                    "thesis": f"Agent failed: {str(e)[:100]}"
-                }
-        
-        # Should never reach here, but fallback
-        return {
-            "agent": agent_type,
-            "raw": "Unknown error",
-            "parsed": None,
-            "error": "Unknown error",
-            "thesis": f"{agent_type} agent failed"
-        }
+        finally:
+            heartbeat_task.cancel()
 
     # Step 2-5: Run all 4 agents in parallel
     update_substep(1, "Running Bull/Bear/Regime/Value agents")
     append_log(run_id, f"[{ticker}] Starting 4 agents in parallel...")
-
-    # Run agents with cancellation support - if any raises CancelledError due to skip, propagate it
-    # Use return_exceptions=True to catch CancelledError in results
-    results = await asyncio.gather(
+    bull, bear, regime, value = await asyncio.gather(
         call_agent("bull", get_bull_prompt()),
         call_agent("bear", get_bear_prompt()),
         call_agent("regime", get_regime_prompt()),
         call_agent("value", get_value_prompt()),
-        return_exceptions=True
     )
-    
-    # Check for skip cancellation in results BEFORE processing
-    for i, result in enumerate(results):
-        if isinstance(result, asyncio.CancelledError):
-            if "skipped" in str(result).lower():
-                append_log(run_id, f"[{ticker}] skipped by user (during agent {['bull', 'bear', 'regime', 'value'][i]})")
-                raise ValueError("Ticker skipped by user")
-        elif isinstance(result, Exception) and "skipped" in str(result).lower():
-            append_log(run_id, f"[{ticker}] skipped by user (agent {['bull', 'bear', 'regime', 'value'][i]} returned skip)")
-            raise ValueError("Ticker skipped by user")
-
-    bull = results[0] if not isinstance(results[0], Exception) else {"agent": "bull", "thesis": "Failed", "error": str(results[0]), "raw": str(results[0])}
-    bear = results[1] if not isinstance(results[1], Exception) else {"agent": "bear", "thesis": "Failed", "error": str(results[1]), "raw": str(results[1])}
-    regime = results[2] if not isinstance(results[2], Exception) else {"agent": "regime", "thesis": "Failed", "error": str(results[2]), "raw": str(results[2])}
-    value = results[3] if not isinstance(results[3], Exception) else {"agent": "value", "thesis": "Failed", "error": str(results[3]), "raw": str(results[3])}
-
-    # Check if ticker was skipped after agents complete
-    if ticker in read_skipped_set(run_id):
-        append_log(run_id, f"[{ticker}] skipped by user (after agents complete)")
-        raise ValueError("Ticker skipped by user")
 
     append_log(run_id, f"[{ticker}] 4 agents complete. Starting judge...")
     update_substep(5, "Running Judge")
@@ -1652,35 +1375,31 @@ async def run_single_debate_with_news(
     # made against the numbers. It could only referee prose. Giving it the same
     # context the analysts got costs a few hundred tokens and lets it catch an
     # agent that has misread the data.
+    #
+    # `raw` is the same memo as an escaped string; left in, it only fills the
+    # rest of the character budget with a cut-off second copy.
+    def memo(agent: dict, limit: int) -> str:
+        return json.dumps({k: v for k, v in agent.items() if k != "raw"}, indent=2)[:limit]
+
     judge_context = f"""{full_context}
 
 Bull Agent Output:
-{json.dumps(bull, indent=2)[:2000]}
+{memo(bull, 2000)}
 
 Bear Agent Output:
-{json.dumps(bear, indent=2)[:2000]}
+{memo(bear, 2000)}
 
 Regime Agent Output:
-{json.dumps(regime, indent=2)[:1500]}
+{memo(regime, 1500)}
 
 Value Agent Output:
-{json.dumps(value, indent=2)[:2000]}"""
+{memo(value, 2000)}"""
 
-    # Judge with watchdog timeout
-    JUDGE_TIMEOUT = 25.0  # Judge gets more time for synthesis
-    judge_start = asyncio.get_event_loop().time()
-    
-    # Check skipped before judge
-    if ticker in read_skipped_set(run_id):
-        append_log(run_id, f"[{ticker}] skipped by user (before judge)")
-        raise ValueError("Ticker skipped by user")
-    
     try:
         judge = await asyncio.wait_for(
             call_agent("judge", get_judge_prompt(), judge_context),
-            timeout=JUDGE_TIMEOUT
+            timeout=JUDGE_TIMEOUT_S
         )
-        
         # Verify judge has required fields
         if not judge.get("verdict"):
             judge["verdict"] = "HOLD"
@@ -1688,35 +1407,16 @@ Value Agent Output:
             judge["confidence"] = 50
         if not judge.get("reasoning"):
             judge["reasoning"] = "Judge output incomplete"
-            
     except asyncio.TimeoutError:
-        # Check if skipped before treating as timeout
-        if ticker in read_skipped_set(run_id):
-            append_log(run_id, f"[{ticker}] Judge timeout but ticker was skipped")
-            raise ValueError("Ticker skipped by user")
-        elapsed = int(asyncio.get_event_loop().time() - judge_start)
-        append_log(run_id, f"[{ticker}] Judge timeout after {elapsed}s. Using fallback HOLD.")
+        error_msg = f"Timeout after {JUDGE_TIMEOUT_S:.0f}s"
+        append_log(run_id, f"[{ticker}] Judge {error_msg.lower()}. Using fallback HOLD.")
         judge = {
             "verdict": "HOLD",
             "confidence": 30,
-            "reasoning": f"Judge timeout after {elapsed}s. Mixed signal / incomplete inputs. Defaulting to HOLD due to processing timeout.",
-            "error": f"Timeout after {elapsed}s",
-            "raw": f"Judge timeout after {elapsed}s",
-            "judge_timeout": True
-        }
-    except asyncio.CancelledError as e:
-        if "skipped" in str(e).lower():
-            raise ValueError("Ticker skipped by user")
-        raise
-    except Exception as e:
-        error_msg = str(e)[:200]
-        append_log(run_id, f"[{ticker}] Judge failed: {error_msg}")
-        judge = {
-            "verdict": "HOLD",
-            "confidence": 30,
-            "reasoning": f"Judge failed: {error_msg[:100]}. Mixed signal / incomplete inputs.",
+            "reasoning": f"Judge {error_msg.lower()}. Defaulting to HOLD due to processing timeout.",
             "error": error_msg,
-            "raw": str(e)
+            "raw": f"Judge {error_msg.lower()}",
+            "judge_timeout": True
         }
 
     update_substep(6, "Complete")
@@ -1735,7 +1435,9 @@ Value Agent Output:
     # into synthetic HOLDs, which the forced-buy floor then launders into a
     # normal-looking portfolio. Count it so it can be surfaced.
     _agents = [bull, bear, regime, value, judge]
-    llm_failures = sum(1 for a in _agents if isinstance(a, dict) and a.get("error"))
+    # A reply that was not JSON is a failure too: safe_parse_json turned it into a
+    # synthetic HOLD.
+    llm_failures = sum(1 for a in _agents if a.get("error") or a.get("parse_error"))
 
     return {
         "ticker": ticker,
@@ -1930,8 +1632,8 @@ async def get_run_status(run_id: str):
 async def skip_ticker(run_id: str, req: SkipRequest):
     """
     Mark the current (or specified) ticker as skipped so the orchestrator advances.
-    Recorded in run metadata; in-flight work for that ticker will be ignored when it completes.
-    This is IMMEDIATE - the debate loop checks skipped set every 5s and will cancel in-flight calls.
+    Recorded in run metadata; the debate loop checks it every second and cancels that
+    ticker's in-flight calls.
     """
     if not read_artifact(run_id, "status.json"):
         raise HTTPException(status_code=404, detail="Run not found")
@@ -1943,16 +1645,6 @@ async def skip_ticker(run_id: str, req: SkipRequest):
     # Add to skipped set immediately (atomic write)
     skipped_set = add_skipped(run_id, ticker, req.reason or "user_timeout")
     append_log(run_id, f"[{ticker}] ⏭️ SKIPPED by user (reason: {req.reason or 'user_timeout'}) - will cancel in-flight calls")
-
-    # Force flush log immediately
-    run_dir = get_run_dir(run_id)
-    logs_path = os.path.join(run_dir, "logs.txt")
-    try:
-        with open(logs_path, 'a') as f:
-            f.flush()
-            os.fsync(f.fileno())
-    except:
-        pass
 
     # Refresh status so progress includes skipped (bump updatedAt so UI sees change immediately).
     # If we're skipping the CURRENT ticker, clear current and set message so UI stops showing
@@ -1971,14 +1663,6 @@ async def skip_ticker(run_id: str, req: SkipRequest):
             prog["substep_total"] = prog.get("substep_total") or 6
             status["progress"] = prog
         write_artifact(run_id, "status.json", json.dumps(status, indent=2))
-        # Force flush status
-        try:
-            status_path = os.path.join(run_dir, "status.json")
-            with open(status_path, 'r+') as f:
-                f.flush()
-                os.fsync(f.fileno())
-        except:
-            pass
 
     return {"success": True, "ticker": ticker, "reason": req.reason or "user_timeout", "skipped_set": sorted(list(skipped_set))}
 
@@ -2008,7 +1692,7 @@ async def get_artifact(run_id: str, filename: str):
 
 
 @app.post("/run/{run_id}/debate")
-async def start_debate(run_id: str, req: DebateRequest, background_tasks: BackgroundTasks):
+async def start_debate(run_id: str, req: DebateRequest):
     """
     Start debate pipeline for a run.
     Returns immediately, runs debate in background.
@@ -2021,20 +1705,44 @@ async def start_debate(run_id: str, req: DebateRequest, background_tasks: Backgr
     if not read_artifact(run_id, "rocket_scores.json"):
         raise HTTPException(status_code=400, detail="RocketScore not complete. Run pipeline first.")
 
-    # Update status
-    write_status(run_id, "debate", {
-        "done": 0,
-        "total": 0,
-        "current": None,
-        "message": "Starting debate..."
-    })
+    # A second start would pay for every LLM call again while both pipelines
+    # overwrite each other's artifacts.
+    with _active_debates_lock:
+        if run_id in _active_debates:
+            return {"success": True, "message": "Debate already running"}
+        _active_debates.add(run_id)
 
-    # Start debate in background
-    background_tasks.add_task(
-        lambda: executor.submit(run_debate_pipeline, run_id, req.extras)
-    )
+    try:
+        write_status(run_id, "debate", {
+            "done": 0,
+            "total": 0,
+            "current": None,
+            "message": "Starting debate..."
+        })
+        executor.submit(_run_claimed_debate, run_id, req.extras)
+    except Exception:
+        _release_debate(run_id)
+        raise
 
     return {"success": True, "message": "Debate started"}
+
+
+# Runs with a debate in progress in this process. In memory on purpose: after a
+# crash or restart nothing is running, whatever status.json still says.
+_active_debates: set = set()
+_active_debates_lock = threading.Lock()
+
+
+def _release_debate(run_id: str):
+    with _active_debates_lock:
+        _active_debates.discard(run_id)
+
+
+def _run_claimed_debate(run_id: str, extras: Optional[List[str]]):
+    try:
+        run_debate_pipeline(run_id, extras)
+    finally:
+        _release_debate(run_id)
 
 
 class CrossExamRequest(BaseModel):
