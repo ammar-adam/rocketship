@@ -27,22 +27,9 @@ import time
 import httpx
 
 from evals import config as C
+from evals.llm import _load_dotenv
 
 URL = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
-
-
-def _load_dotenv() -> None:
-    """Minimal .env reader so the key never has to be exported by hand."""
-    path = os.path.join(C.REPO_ROOT, ".env")
-    if not os.path.exists(path):
-        return
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            os.environ.setdefault(k.strip(), v.strip())
 
 
 def probe(model: str, thinking: dict | None) -> dict:

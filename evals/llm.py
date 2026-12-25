@@ -40,10 +40,6 @@ def set_guard(guard) -> None:
     _GUARD = guard
 
 
-def get_guard():
-    return _GUARD
-
-
 class LLMUnavailable(RuntimeError):
     pass
 
