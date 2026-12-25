@@ -54,6 +54,7 @@ export default function DebateLoadingPage() {
   const lastSignatureRef = useRef<string>('');
   const lastChangeTsRef = useRef<number>(Date.now());
   const keepWaitingUsedRef = useRef(false);
+  const lastEventRef = useRef(0);
 
   // Elapsed time ticker
   useEffect(() => {
@@ -187,9 +188,11 @@ export default function DebateLoadingPage() {
       .catch(() => {});
   }, [runId]);
 
-  // Poll status every 2s as fallback — prevents "stuck" UI when SSE drops or lags
+  // Poll status every 2s as fallback — prevents "stuck" UI when SSE drops or lags.
+  // The stream pings every 2s, so 5s of silence means it is gone.
   useEffect(() => {
     const poll = async () => {
+      if (Date.now() - lastEventRef.current < 5000) return;
       try {
         const res = await fetch(`/api/run/${runId}/status`, { cache: 'no-store' });
         if (!res.ok) return;
@@ -214,6 +217,7 @@ export default function DebateLoadingPage() {
     const eventSource = new EventSource(`/api/run/${runId}/events`);
 
     eventSource.onmessage = (event) => {
+      lastEventRef.current = Date.now();
       try {
         const parsed = JSON.parse(event.data);
         if (parsed.type === 'status' && parsed.data) {
@@ -234,6 +238,7 @@ export default function DebateLoadingPage() {
     };
 
     eventSource.onerror = () => {
+      lastEventRef.current = 0;
       eventSource.close();
     };
 

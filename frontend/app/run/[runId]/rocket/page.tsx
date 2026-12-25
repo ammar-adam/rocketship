@@ -21,6 +21,9 @@ interface Status {
   errors?: string[];
 }
 
+// The screen is over in these stages; nothing further is worth watching for.
+const FINISHED_STAGES = ['debate_ready', 'done', 'error'];
+
 export default function RocketLoadingPage() {
   const params = useParams();
   const router = useRouter();
@@ -40,6 +43,8 @@ export default function RocketLoadingPage() {
   const lastLogTimeRef = useRef<number>(Date.now());
   const lastPingRef = useRef<number>(Date.now());
   const pollingRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const finishedRef = useRef(false);
+  const connectedRef = useRef(false);
   
   // Fallback polling - fetches both status and logs
   const pollStatus = useCallback(async () => {
@@ -50,10 +55,7 @@ export default function RocketLoadingPage() {
         const data = await statusRes.json();
         setStatus(data);
         
-        const stage = data.stage;
-        if (stage === 'error') {
-          return;
-        }
+        finishedRef.current = FINISHED_STAGES.includes(data.stage);
       }
       
       // Fetch logs
@@ -71,6 +73,8 @@ export default function RocketLoadingPage() {
         // Logs not available yet
       }
       
+      if (finishedRef.current) return;
+      
       // Continue polling
       pollingRef.current = setTimeout(pollStatus, 1500);
     } catch {
@@ -78,7 +82,7 @@ export default function RocketLoadingPage() {
       // Retry after delay
       pollingRef.current = setTimeout(pollStatus, 3000);
     }
-  }, [runId, router]);
+  }, [runId]);
   
   // Elapsed time ticker with stuck detection and connection monitoring
   useEffect(() => {
@@ -88,7 +92,7 @@ export default function RocketLoadingPage() {
       
       // Connection warning: no ping in >5 seconds
       const timeSinceLastPing = (Date.now() - lastPingRef.current) / 1000;
-      if (sseConnected && !usingPolling && timeSinceLastPing > 5) {
+      if (sseConnected && !usingPolling && !finishedRef.current && timeSinceLastPing > 5) {
         setConnectionWarning(true);
         // Start polling as fallback
         if (!pollingRef.current) {
@@ -115,7 +119,7 @@ export default function RocketLoadingPage() {
     
     // Set timeout for SSE connection - fallback to polling after 3s
     sseTimeout = setTimeout(() => {
-      if (!sseConnected) {
+      if (!connectedRef.current) {
         console.log('SSE timeout, falling back to polling');
         eventSource.close();
         setUsingPolling(true);
@@ -124,6 +128,7 @@ export default function RocketLoadingPage() {
     }, 3000);
     
     eventSource.onopen = () => {
+      connectedRef.current = true;
       setSseConnected(true);
       if (sseTimeout) clearTimeout(sseTimeout);
     };
@@ -146,10 +151,7 @@ export default function RocketLoadingPage() {
           lastPingRef.current = Date.now();
           
           // Check for completion - include debate_ready as completion
-          const stage = parsed.data.stage;
-          if (stage === 'error') {
-            eventSource.close();
-          }
+          finishedRef.current = FINISHED_STAGES.includes(parsed.data.stage);
         }
         
         if (parsed.type === 'log' && parsed.data) {
@@ -166,18 +168,20 @@ export default function RocketLoadingPage() {
       // Fallback to polling
       console.log('SSE error, falling back to polling');
       eventSource.close();
-      if (!usingPolling) {
-        setUsingPolling(true);
-        pollStatus();
-      }
+      // The server closes the stream itself once the run is finished.
+      if (finishedRef.current || pollingRef.current) return;
+      setUsingPolling(true);
+      pollStatus();
     };
     
     return () => {
       if (sseTimeout) clearTimeout(sseTimeout);
       eventSource.close();
       if (pollingRef.current) clearTimeout(pollingRef.current);
+      pollingRef.current = null;
+      connectedRef.current = false;
     };
-  }, [runId, router, sseConnected, usingPolling, pollStatus]);
+  }, [runId, pollStatus]);
   
   const progress = status?.progress;
   const progressPct = progress && progress.total > 0 
