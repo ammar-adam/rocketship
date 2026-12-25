@@ -27,6 +27,7 @@ import os
 import re
 import sys
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 
 from evals import config as C
 from evals.asof import LeakError
@@ -153,6 +154,7 @@ def fetch_news_as_of(ticker: str, as_of: str, days: int | None = None,
 # Fixture
 # ---------------------------------------------------------------------------
 
+@lru_cache(maxsize=1)
 def load_fixture() -> dict:
     if not os.path.exists(C.NEWS_FIXTURE_PATH):
         return {}
@@ -187,6 +189,7 @@ def build_fixture() -> dict:
     os.makedirs(C.FIXTURE_DIR, exist_ok=True)
     with open(C.NEWS_FIXTURE_PATH, "w", encoding="utf-8") as f:
         json.dump(out, f, indent=2)
+    load_fixture.cache_clear()
     print("\nWrote " + C.NEWS_FIXTURE_PATH + ": " + str(with_news) + "/" + str(total)
           + " pairs with articles, " + str(errors) + " errors")
     return out
